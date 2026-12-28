@@ -2801,7 +2801,10 @@ Current Notification Manager state:
 
         let locked = parse_auth_state(
             "",
-            &trust.replace("trustManaged=0, deviceLocked=0", "trustManaged=0, deviceLocked=1"),
+            &trust.replace(
+                "trustManaged=0, deviceLocked=0",
+                "trustManaged=0, deviceLocked=1",
+            ),
             "",
             "",
             "",
