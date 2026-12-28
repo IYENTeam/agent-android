@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use agent_android_protocol::{
     AoaControlTransport, AoaHidSession, AxNode, INPUT_FAST_KIND_TOUCH, InputFastEvent,
-    LogcatFilter, MockAoaTransport, NusbAoaTransport, ProtocolResult, android_key_to_hid_usage,
-    ascii_to_hid_chord, discover_usb_aoa_devices, encode_aoa_keyboard_report,
-    encode_aoa_mouse_report, resolve_key_spec,
+    LogcatFilter, MdnsService, MockAoaTransport, NusbAoaTransport, ProtocolResult,
+    android_key_to_hid_usage, ascii_to_hid_chord, discover_usb_aoa_devices,
+    encode_aoa_keyboard_report, encode_aoa_mouse_report, resolve_key_spec,
 };
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -50,6 +50,24 @@ fn find_deepest_node_at(nodes: &[AxNode], x: i32, y: i32) -> Option<&AxNode> {
         .iter()
         .filter(|n| point_in_ax_bounds(x, y, n.bounds))
         .min_by_key(|n| (n.bounds.area(), !n.clickable))
+}
+
+/// Match an mDNS service by instance name (as listed, or with the service type that
+/// `adb devices` appends), device serial (`adb-<serial>-<suffix>`), `host:port`, or `host`.
+fn mdns_service_matches(svc: &MdnsService, target: &str) -> bool {
+    let serial = svc
+        .instance
+        .split_whitespace()
+        .next()
+        .and_then(|name| name.strip_prefix("adb-"))
+        .and_then(|name| name.rsplit_once('-'))
+        .map(|(serial, _)| serial);
+    let host = svc.endpoint.rsplit_once(':').map(|(host, _)| host);
+    let instance = target.split("._adb").next().unwrap_or(target);
+    svc.instance == instance
+        || svc.endpoint == target
+        || serial == Some(target)
+        || host == Some(target)
 }
 
 async fn drain_adb_service_reply(mut stream: agent_android_protocol::BoxedAdbStream) {
@@ -1534,7 +1552,11 @@ impl AndroidClient {
                     }))
                 }
                 "connect-mdns" | "connect_mdns" => {
-                    let services = self.backend.list_mdns_services().await?;
+                    let want = target.map(str::trim).filter(|t| !t.is_empty());
+                    let mut services = self.backend.list_mdns_services().await?;
+                    if let Some(t) = want {
+                        services.retain(|s| mdns_service_matches(s, t));
+                    }
                     let tls_svc = services
                         .iter()
                         .find(|s| s.service_type.contains("_adb-tls-connect"))
@@ -1551,7 +1573,10 @@ impl AndroidClient {
                         && let Some(adb) = self.backend.adb_client()
                         && let Ok(devs) = adb.devices().await
                     {
-                        for dev in devs.into_iter().filter(|d| d.state == "device") {
+                        for dev in devs
+                            .into_iter()
+                            .filter(|d| d.state == "device" && want.is_none_or(|t| d.serial == t))
+                        {
                             let tls_raw = adb
                                 .shell(
                                     &dev.serial,
@@ -1587,7 +1612,13 @@ impl AndroidClient {
                     let Some(endpoint) = connected_endpoint else {
                         return Err(CoreError::coded(
                             "MDNS_NOT_FOUND",
-                            "No wireless ADB mDNS services discovered on the local network.",
+                            match want {
+                                Some(t) => format!(
+                                    "No wireless ADB mDNS service matching '{t}' discovered on the local network."
+                                ),
+                                None => "No wireless ADB mDNS services discovered on the local network."
+                                    .to_string(),
+                            },
                         ));
                     };
                     if !self.is_mock() {
