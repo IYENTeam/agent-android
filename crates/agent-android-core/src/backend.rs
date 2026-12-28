@@ -2402,7 +2402,14 @@ impl AdbBackend {
             && display_id.is_none()
             && matches!(method.as_str(), "auto" | "pasteboard")
         {
-            let active_stream = self.scrcpy_streams.lock().unwrap().get(&target).cloned();
+            // A closed stream may still accept one control write that never reaches the device.
+            let active_stream = self
+                .scrcpy_streams
+                .lock()
+                .unwrap()
+                .get(&target)
+                .filter(|s| !s.nalu_metrics().closed)
+                .cloned();
             if let Some(stream) = active_stream {
                 if stream.control_enabled() {
                     let prev_clip = stream.latest_clipboard().await;
@@ -8578,6 +8585,127 @@ mod tests {
             "expected dead 0-frame scrcpy stream to trigger long OEM crash cooldown"
         );
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn type_text_skips_closed_scrcpy_stream_and_falls_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Loopback scrcpy server that completes the handshake, then drops both sockets.
+        let video_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let video_addr = video_listener.local_addr().unwrap();
+        let control_addr = control_listener.local_addr().unwrap();
+        let scrcpy_srv = tokio::spawn(async move {
+            let (mut video, _) = video_listener.accept().await.unwrap();
+            let (control, _) = control_listener.accept().await.unwrap();
+            let mut hs = [0u8; 77];
+            hs[1..11].copy_from_slice(b"ClosedMock");
+            hs[65..69].copy_from_slice(&agent_android_protocol::SCRCPY_CODEC_ID_H264.to_be_bytes());
+            hs[69..73].copy_from_slice(&608u32.to_be_bytes());
+            hs[73..77].copy_from_slice(&1280u32.to_be_bytes());
+            video.write_all(&hs).await.unwrap();
+            video.shutdown().await.unwrap();
+            drop(control);
+        });
+        let stream = Arc::new(
+            ScrcpyStreamClient::connect_sockets_with_ffmpeg(
+                video_addr,
+                control_addr,
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap(),
+        );
+        scrcpy_srv.await.unwrap();
+        assert!(
+            stream
+                .latest_frame_after(0, Duration::from_secs(1))
+                .await
+                .is_none()
+        );
+        assert!(stream.nalu_metrics().closed);
+        assert!(stream.control_enabled());
+
+        // Loopback ADB server that records the shell services it is asked to open.
+        let adb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adb_port = adb_listener.local_addr().unwrap().port();
+        let services = Arc::new(Mutex::new(Vec::<String>::new()));
+        let services_srv = Arc::clone(&services);
+        let adb_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = adb_listener.accept().await {
+                loop {
+                    let mut len = [0u8; 4];
+                    if sock.read_exact(&mut len).await.is_err() {
+                        break;
+                    }
+                    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                    let mut req = vec![0u8; n];
+                    sock.read_exact(&mut req).await.unwrap();
+                    let req = String::from_utf8(req).unwrap();
+                    sock.write_all(b"OKAY").await.unwrap();
+                    if req.starts_with("host:tport") || req.starts_with("host:transport") {
+                        continue;
+                    }
+                    if req.starts_with("host") {
+                        // Reply to `:features` so shell calls use shell_v2.
+                        sock.write_all(b"0008shell_v2").await.unwrap();
+                    } else {
+                        services_srv.lock().unwrap().push(req);
+                        // shell_v2 exit packet: id=3, len=1, status=0
+                        sock.write_all(&[3, 1, 0, 0, 0, 0]).await.unwrap();
+                    }
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let adb = AdbClient::with_rpc(
+            Some(PathBuf::from("/nonexistent-adb-offline-test")),
+            agent_android_protocol::AdbServerRpc::new("127.0.0.1", adb_port),
+        );
+        let backend = AdbBackend::new(adb, tmp.path().to_path_buf(), false);
+        backend.attach_scrcpy_stream("CLOSED-SCRCPY-1", stream);
+
+        let res = backend
+            .type_text(
+                "hello",
+                Some("CLOSED-SCRCPY-1"),
+                "auto",
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["method"], "adb_input_ascii");
+        assert!(
+            services
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("input text hello")),
+            "text must reach the device through the fallback: {:?}",
+            services.lock().unwrap()
+        );
+
+        // Unicode has no fallback here, so it must fail instead of reporting success.
+        let err = backend
+            .type_text(
+                "안녕하세요",
+                Some("CLOSED-SCRCPY-1"),
+                "auto",
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "UNICODE_INPUT_UNAVAILABLE");
+        adb_srv.abort();
     }
 
     #[test]
