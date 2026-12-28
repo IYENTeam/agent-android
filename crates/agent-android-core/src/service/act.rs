@@ -1603,7 +1603,10 @@ impl AndroidClient {
                     self.backend
                         .type_text_with_options(
                             &text,
+                            // Secret input already replaces the whole field via ACTION_SET_TEXT.
+                            req.clear && !req.no_clipboard_no_argv,
                             req.submit,
+                            req.verify,
                             method,
                             req.display_id,
                             req.no_clipboard_no_argv,
@@ -2264,7 +2267,10 @@ impl AndroidClient {
                     self.backend
                         .type_text_with_options(
                             &text,
+                            // Secret input already replaces the whole field via ACTION_SET_TEXT.
+                            req.clear && !req.no_clipboard_no_argv,
                             req.submit,
+                            req.verify,
                             method,
                             req.display_id,
                             req.no_clipboard_no_argv,

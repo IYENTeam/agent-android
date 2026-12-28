@@ -1851,6 +1851,105 @@ async fn observe_search_ref(client: &AndroidClient) -> (String, String) {
 }
 
 #[tokio::test]
+async fn typing_on_secondary_display_honors_clear_and_verify() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Loopback ADB server that records the shell services it is asked to open.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let services = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let services_srv = Arc::clone(&services);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let mut len = [0u8; 4];
+                if sock.read_exact(&mut len).await.is_err() {
+                    break;
+                }
+                let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                let mut req = vec![0u8; n];
+                sock.read_exact(&mut req).await.unwrap();
+                let req = String::from_utf8(req).unwrap();
+                sock.write_all(b"OKAY").await.unwrap();
+                if req.starts_with("host:tport") || req.starts_with("host:transport") {
+                    continue;
+                }
+                if req.starts_with("host") {
+                    // Reply to `:features` so shell calls use shell_v2.
+                    sock.write_all(b"0008shell_v2").await.unwrap();
+                } else {
+                    services_srv.lock().unwrap().push(req);
+                    // shell_v2 exit packet: id=3, len=1, status=0
+                    sock.write_all(&[3, 1, 0, 0, 0, 0]).await.unwrap();
+                }
+                break;
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = AdbClient::with_rpc(
+        Some(PathBuf::from("/nonexistent-adb-offline-test")),
+        agent_android_protocol::AdbServerRpc::new("127.0.0.1", port),
+    );
+    let client = AndroidClient::with_backend(
+        Arc::new(AdbBackend::new(adb, tmp.path().to_path_buf(), false)),
+        Some("SECONDARY-DISPLAY-1".into()),
+        true,
+        false,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    );
+
+    for action in ["type_text", "fill"] {
+        services.lock().unwrap().clear();
+        let res = client
+            .act(&AndroidAction {
+                action: action.into(),
+                x: Some(100.0),
+                y: Some(200.0),
+                text: Some("new".into()),
+                clear: true,
+                display_id: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["cleared"], true, "{action}");
+        assert!(res["verified"].is_null(), "{action}: verify was not asked");
+        let sent = services.lock().unwrap().clone();
+        let select_all = sent
+            .iter()
+            .position(|s| s.contains("input -d 2 keycombination 113 29"));
+        let typed = sent.iter().position(|s| s.contains("input -d 2 text new"));
+        assert!(
+            select_all.is_some() && select_all < typed,
+            "{action}: field must be cleared on display 2 before typing: {sent:?}"
+        );
+    }
+
+    // `clear=false` keeps existing text, and `verify=true` still reads the field back.
+    services.lock().unwrap().clear();
+    let res = client
+        .act(&AndroidAction {
+            action: "type_text".into(),
+            text: Some("new".into()),
+            verify: true,
+            display_id: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(res["cleared"], false);
+    assert!(res["verified"].is_boolean());
+    let sent = services.lock().unwrap().clone();
+    assert!(!sent.iter().any(|s| s.contains("keycombination")));
+    srv.abort();
+}
+
+#[tokio::test]
 async fn fill_secret_injects_alias_without_leaking_value_and_enforces_scope() {
     let tmp = tempfile::tempdir().unwrap();
     let (mock, client) = rw_client(tmp.path());

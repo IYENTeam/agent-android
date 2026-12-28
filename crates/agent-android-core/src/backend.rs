@@ -1048,16 +1048,19 @@ pub trait AndroidBackend: Send + Sync {
         submit: bool,
         verify: bool,
     ) -> CoreResult<Value>;
+    #[allow(clippy::too_many_arguments)]
     async fn type_text_with_options(
         &self,
         text: &str,
+        clear: bool,
         submit: bool,
+        verify: bool,
         method: &str,
         _display_id: Option<u32>,
         _no_clipboard_no_argv: bool,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
-        self.type_text(text, serial, method, false, submit, true)
+        self.type_text(text, serial, method, clear, submit, verify)
             .await
     }
     #[allow(clippy::too_many_arguments)]
@@ -5667,7 +5670,9 @@ impl AndroidBackend for AdbBackend {
     async fn type_text_with_options(
         &self,
         text: &str,
+        clear: bool,
         submit: bool,
+        verify: bool,
         method: &str,
         display_id: Option<u32>,
         no_clipboard_no_argv: bool,
@@ -5677,9 +5682,9 @@ impl AndroidBackend for AdbBackend {
             text,
             serial,
             method,
-            false,
+            clear,
             submit,
-            true,
+            verify,
             display_id,
             no_clipboard_no_argv,
         )
@@ -7678,7 +7683,9 @@ impl AndroidBackend for MockAndroidBackend {
     async fn type_text_with_options(
         &self,
         text: &str,
+        clear: bool,
         submit: bool,
+        verify: bool,
         method: &str,
         display_id: Option<u32>,
         no_clipboard_no_argv: bool,
@@ -7694,7 +7701,11 @@ impl AndroidBackend for MockAndroidBackend {
             ));
         }
         let mut st = self.state.lock().unwrap();
-        st.typed_text.push_str(text);
+        if clear {
+            st.typed_text = text.to_string();
+        } else {
+            st.typed_text.push_str(text);
+        }
         let used_method = if no_clipboard_no_argv {
             "mock_action_set_text"
         } else {
@@ -7704,9 +7715,9 @@ impl AndroidBackend for MockAndroidBackend {
             "action": "type_text",
             "method": used_method,
             "length": text.chars().count(),
-            "cleared": false,
+            "cleared": clear,
             "submitted": submit,
-            "verified": true,
+            "verified": if verify { Some(true) } else { None },
             "clipboard_restored": !no_clipboard_no_argv,
             "display_id": display_id.unwrap_or(0),
         }))
@@ -8202,14 +8213,32 @@ mod tests {
 
         // Secret mode refuses clipboard/argv transports
         let err = mock
-            .type_text_with_options("sample-input", false, "pasteboard", Some(2), true, None)
+            .type_text_with_options(
+                "sample-input",
+                false,
+                false,
+                true,
+                "pasteboard",
+                Some(2),
+                true,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code(), "SECRET_TRANSPORT_UNSAFE");
 
         // Secret mode with auto uses ACTION_SET_TEXT and preserves display_id
         let ok = mock
-            .type_text_with_options("sample-input", true, "auto", Some(2), true, None)
+            .type_text_with_options(
+                "sample-input",
+                false,
+                true,
+                true,
+                "auto",
+                Some(2),
+                true,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(ok["method"], "mock_action_set_text");
