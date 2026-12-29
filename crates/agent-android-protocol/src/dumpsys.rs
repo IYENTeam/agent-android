@@ -821,16 +821,19 @@ pub fn parse_call_state(telephony_out: &str, telecom_out: &str) -> CallState {
 
     let mut telecom_calls = Vec::new();
     let mut is_voip = false;
-    let mut in_calls_section = false;
+    // Indent of the `mCalls:` header while inside that section. Live calls are nested below it;
+    // siblings such as `mCallAudioManager:` hold the history of calls that already ended.
+    let mut calls_indent: Option<usize> = None;
     for line in telecom_out.lines() {
         let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
         if trimmed.starts_with("mCalls:") {
-            in_calls_section = true;
+            calls_indent = Some(indent);
             continue;
         }
-        if in_calls_section {
-            if trimmed.is_empty() || (!line.starts_with(' ') && !line.starts_with('\t')) {
-                in_calls_section = false;
+        if let Some(header_indent) = calls_indent {
+            if trimmed.is_empty() || indent <= header_indent {
+                calls_indent = None;
                 continue;
             }
             if let Some(c) = tc_re.captures(trimmed) {
@@ -2769,5 +2772,31 @@ Current Notification Manager state:
         assert_eq!(items[1].package, "com.slack");
         assert_eq!(items[1].channel_id, "mentions");
         assert!(items[1].snoozed);
+    }
+
+    #[test]
+    fn call_state_ignores_ended_calls_after_an_empty_calls_section() {
+        let telephony = "Phone Id=0\n  mCallState=0\nPhone Id=1\n  mCallState=0\n";
+        // Galaxy A35 / Android 16: `mCalls:` is empty and its sibling holds the call history.
+        let telecom = "CallsManager: \n  mCalls: \n  mCallAudioManager:\n    All calls:\n      TC@1\n    Enter RINGING\n    state=ACTIVE\n";
+        let state = parse_call_state(telephony, telecom);
+        assert!(!state.in_call);
+        assert!(!state.ringing);
+        assert!(!state.offhook);
+        assert_eq!(state.state, "idle");
+        assert!(state.telecom_calls.is_empty());
+    }
+
+    #[test]
+    fn call_state_still_reports_a_live_call_nested_under_calls() {
+        let telecom = "CallsManager: \n  mCalls: \n    [Call id=TC@2, state=RINGING, self_managed]\n  mCallAudioManager:\n    state=ACTIVE\n";
+        let state = parse_call_state("", telecom);
+        assert!(state.in_call);
+        assert!(state.ringing);
+        assert!(
+            !state.offhook,
+            "the sibling section must not add a second state"
+        );
+        assert_eq!(state.telecom_calls.len(), 1);
     }
 }
