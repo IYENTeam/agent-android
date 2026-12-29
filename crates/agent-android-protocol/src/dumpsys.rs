@@ -840,16 +840,19 @@ pub fn parse_call_state(telephony_out: &str, telecom_out: &str) -> CallState {
 
     let mut telecom_calls = Vec::new();
     let mut is_voip = false;
-    let mut in_calls_section = false;
+    // Indent of the `mCalls:` header while inside that section. Live calls are nested below it;
+    // siblings such as `mCallAudioManager:` hold the history of calls that already ended.
+    let mut calls_indent: Option<usize> = None;
     for line in telecom_out.lines() {
         let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
         if trimmed.starts_with("mCalls:") {
-            in_calls_section = true;
+            calls_indent = Some(indent);
             continue;
         }
-        if in_calls_section {
-            if trimmed.is_empty() || (!line.starts_with(' ') && !line.starts_with('\t')) {
-                in_calls_section = false;
+        if let Some(header_indent) = calls_indent {
+            if trimmed.is_empty() || indent <= header_indent {
+                calls_indent = None;
                 continue;
             }
             if let Some(c) = tc_re.captures(trimmed) {
@@ -1380,26 +1383,82 @@ pub fn resolve_sf_display_id(
         .map(|d| d.sf_id.clone())
 }
 
+fn line_indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Exclusive end of the `NotificationRecord(...)` block whose header is `lines[start]`.
+///
+/// Text extras are printed verbatim, so their continuation lines can have any indentation:
+/// inside `extras={ ... }` only the closing brace at the opening indentation ends the section.
+fn notification_block_end(lines: &[&str], start: usize) -> usize {
+    let header_indent = line_indent(lines[start]);
+    let mut end = start + 1;
+    while end < lines.len() {
+        let line = lines[end];
+        if line.contains("NotificationRecord(") {
+            break;
+        }
+        let indent = line_indent(line);
+        if !line.trim().is_empty() && indent <= header_indent {
+            break;
+        }
+        if line.trim() == "extras={" {
+            let close = lines[end + 1..]
+                .iter()
+                .take_while(|l| !l.contains("NotificationRecord("))
+                .position(|l| l.trim() == "}" && line_indent(l) == indent);
+            if let Some(offset) = close {
+                end += offset + 1;
+            }
+        }
+        end += 1;
+    }
+    end
+}
+
 fn notification_extra(block: &[&str], key: &str) -> String {
     let prefix = format!("{key}=");
-    let Some(rest) = block
-        .iter()
-        .find_map(|line| line.trim().strip_prefix(prefix.as_str()))
-    else {
+    let Some((idx, first)) = block.iter().enumerate().find_map(|(i, line)| {
+        line.trim_start()
+            .strip_prefix(prefix.as_str())
+            .map(|rest| (i, rest))
+    }) else {
         return String::new();
     };
-    let rest = rest.trim();
-    if rest == "null" {
+    if first.trim() == "null" {
         return String::new();
     }
     // `String (value)` / `SpannableString (value)` -> `value`
-    if let Some(open) = rest.find(" (") {
-        let type_name = &rest[..open];
-        if rest.ends_with(')') && type_name.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return rest[open + 2..rest.len() - 1].to_string();
+    if let Some(open) = first.find(" (") {
+        let type_name = first[..open].trim_start();
+        if type_name.chars().all(|c| c.is_ascii_alphanumeric()) {
+            // The value ends at the `)` followed by the next extra or the end of the extras.
+            let indent = line_indent(block[idx]);
+            let is_boundary = |line: &str| {
+                let at = line_indent(line);
+                (at == indent
+                    && line
+                        .trim()
+                        .split_once('=')
+                        .is_some_and(|(k, _)| !k.contains(char::is_whitespace)))
+                    || (at < indent && line.trim() == "}")
+            };
+            let last = (idx..block.len()).find(|&i| {
+                block[i].trim_end().ends_with(')')
+                    && block.get(i + 1).is_some_and(|next| is_boundary(next))
+            });
+            let mut value = first[open + 2..].to_string();
+            for line in &block[idx + 1..=last.unwrap_or(idx)] {
+                value.push('\n');
+                value.push_str(line);
+            }
+            if let Some(value) = value.trim_end().strip_suffix(')') {
+                return value.to_string();
+            }
         }
     }
-    rest.to_string()
+    first.trim().to_string()
 }
 
 /// Parse posted notifications from `dumpsys notification --noredact`.
@@ -1431,19 +1490,7 @@ pub fn parse_notifications(dumpsys_notification_noredact: &str) -> Vec<Notificat
             idx += 1;
             continue;
         }
-        let header_indent = header.len() - header.trim_start().len();
-        let mut end = idx + 1;
-        while end < lines.len() {
-            let line = lines[end];
-            if line.contains("NotificationRecord(") {
-                break;
-            }
-            let indent = line.len() - line.trim_start().len();
-            if !line.trim().is_empty() && indent <= header_indent {
-                break;
-            }
-            end += 1;
-        }
+        let end = notification_block_end(&lines, idx);
         let block = &lines[idx..end];
         idx = end;
 
@@ -1624,19 +1671,7 @@ pub fn parse_structured_notifications(
         }
 
         let header = line;
-        let header_indent = indent;
-        let mut end = idx + 1;
-        while end < lines.len() {
-            let next_line = lines[end];
-            if next_line.contains("NotificationRecord(") {
-                break;
-            }
-            let next_indent = next_line.len() - next_line.trim_start().len();
-            if !next_line.trim().is_empty() && next_indent <= header_indent {
-                break;
-            }
-            end += 1;
-        }
+        let end = notification_block_end(&lines, idx);
         let block = &lines[idx..end];
         idx = end;
 
@@ -2438,6 +2473,72 @@ Current Notification Manager state:
     }
 
     #[test]
+    fn parses_multiline_notification_text() {
+        let out = "\
+  Notification List:
+    NotificationRecord(0x0a1b2c3d: pkg=com.example.chat user=UserHandle{0} id=2 tag=null importance=4 key=0|com.example.chat|2|null|10123: Notification(channel=msg flags=0x10 vis=PRIVATE))
+      uid=10123 userId=0
+      key=0|com.example.chat|2|null|10123
+      notification=
+        extras={
+          android.title=String (Alice)
+          android.text=SpannableString (first line (draft)
+second line
+
+  see https://example.com/?a=b (link)
+last line)
+          android.subText=String (Work)
+          android.textLines=CharSequence[] (2)
+            [0] one
+two
+            [1] three
+        }
+      mCreationTimeMs=1765180000000
+    NotificationRecord(0x0e0f0a0b: pkg=com.example.mail user=UserHandle{0} id=7 tag=null importance=3 key=0|com.example.mail|7|null|10200: Notification(channel=mail flags=0x0))
+      key=0|com.example.mail|7|null|10200
+      extras={
+        android.title=String (Report)
+        android.text=null
+        android.bigText=String (line one
+line two)
+      }
+      mCreationTimeMs=1765180000001
+";
+        let text =
+            "first line (draft)\nsecond line\n\n  see https://example.com/?a=b (link)\nlast line";
+        let list = parse_notifications(out);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].title, "Alice");
+        assert_eq!(list[0].text, text);
+        assert_eq!(list[0].posted_at_ms, Some(1_765_180_000_000));
+        assert_eq!(list[1].title, "Report");
+        assert_eq!(list[1].text, "line one\nline two");
+        assert_eq!(list[1].posted_at_ms, Some(1_765_180_000_001));
+
+        let items = parse_structured_notifications(out);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, text);
+        assert_eq!(items[0].sub_text, "Work");
+        assert_eq!(items[0].posted_at_ms, Some(1_765_180_000_000));
+        assert_eq!(items[1].text, "line one\nline two");
+
+        // A dump cut off inside a value still yields the record and the next one is unaffected.
+        let cut = "\
+    NotificationRecord(0x1: pkg=com.example.a key=0|com.example.a|1|null|1:
+      extras={
+        android.text=String (cut
+    NotificationRecord(0x2: pkg=com.example.b key=0|com.example.b|2|null|2:
+      extras={
+        android.text=String (whole)
+      }
+";
+        let list = parse_notifications(cut);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].text, "String (cut");
+        assert_eq!(list[1].text, "whole");
+    }
+
+    #[test]
     fn parses_wakefulness() {
         assert_eq!(
             parse_wakefulness_awake("  mWakefulness=Awake\n  mWakefulnessChanging=false\n"),
@@ -2788,6 +2889,32 @@ Current Notification Manager state:
         assert_eq!(items[1].package, "com.slack");
         assert_eq!(items[1].channel_id, "mentions");
         assert!(items[1].snoozed);
+    }
+
+    #[test]
+    fn call_state_ignores_ended_calls_after_an_empty_calls_section() {
+        let telephony = "Phone Id=0\n  mCallState=0\nPhone Id=1\n  mCallState=0\n";
+        // Galaxy A35 / Android 16: `mCalls:` is empty and its sibling holds the call history.
+        let telecom = "CallsManager: \n  mCalls: \n  mCallAudioManager:\n    All calls:\n      TC@1\n    Enter RINGING\n    state=ACTIVE\n";
+        let state = parse_call_state(telephony, telecom);
+        assert!(!state.in_call);
+        assert!(!state.ringing);
+        assert!(!state.offhook);
+        assert_eq!(state.state, "idle");
+        assert!(state.telecom_calls.is_empty());
+    }
+
+    #[test]
+    fn call_state_still_reports_a_live_call_nested_under_calls() {
+        let telecom = "CallsManager: \n  mCalls: \n    [Call id=TC@2, state=RINGING, self_managed]\n  mCallAudioManager:\n    state=ACTIVE\n";
+        let state = parse_call_state("", telecom);
+        assert!(state.in_call);
+        assert!(state.ringing);
+        assert!(
+            !state.offhook,
+            "the sibling section must not add a second state"
+        );
+        assert_eq!(state.telecom_calls.len(), 1);
     }
 
     #[test]
