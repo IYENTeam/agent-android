@@ -4433,6 +4433,88 @@ async fn wave2_connect_op_and_pair_wifi_enforce_taint_lock_and_epoch() {
 }
 
 #[tokio::test]
+async fn connect_mdns_connects_to_the_requested_device_or_fails() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Loopback ADB server that lists two wireless devices and records `host:connect` requests.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connects = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let connects_srv = Arc::clone(&connects);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut len = [0u8; 4];
+            sock.read_exact(&mut len).await.unwrap();
+            let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+            let mut req = vec![0u8; n];
+            sock.read_exact(&mut req).await.unwrap();
+            let req = String::from_utf8(req).unwrap();
+            let body = if req == "host:mdns:services" {
+                "adb-FAKEAAAA-aaaaaa\t_adb-tls-connect._tcp\t192.0.2.10:40001\n\
+                 adb-FAKEBBBB-bbbbbb\t_adb-tls-connect._tcp\t192.0.2.20:40002\n"
+                    .to_string()
+            } else if let Some(endpoint) = req.strip_prefix("host:connect:") {
+                connects_srv.lock().unwrap().push(endpoint.to_string());
+                format!("connected to {endpoint}")
+            } else {
+                String::new()
+            };
+            sock.write_all(format!("OKAY{:04x}{body}", body.len()).as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = AdbClient::with_rpc(
+        Some(PathBuf::from("/nonexistent-adb-offline-test")),
+        agent_android_protocol::AdbServerRpc::new("127.0.0.1", port),
+    );
+    let client = AndroidClient::with_backend(
+        Arc::new(AdbBackend::new(adb, tmp.path().to_path_buf(), false)),
+        None,
+        true,
+        false,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    );
+
+    for target in [
+        "adb-FAKEBBBB-bbbbbb",
+        "adb-FAKEBBBB-bbbbbb._adb-tls-connect._tcp",
+        "FAKEBBBB",
+        "192.0.2.20:40002",
+        "192.0.2.20",
+    ] {
+        let res = client
+            .connect_op("connect-mdns", Some(target))
+            .await
+            .unwrap();
+        assert_eq!(res["connected"], "192.0.2.20:40002", "target {target}");
+        assert_eq!(res["service_name"], "adb-FAKEBBBB-bbbbbb");
+    }
+    assert_eq!(*connects.lock().unwrap(), vec!["192.0.2.20:40002"; 5]);
+
+    // An unknown target must fail without connecting to any other device.
+    for target in ["adb-FAKECCCC-cccccc", "192.0.2.2"] {
+        let err = client
+            .connect_op("connect-mdns", Some(target))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "MDNS_NOT_FOUND");
+        assert!(err.to_string().contains(target));
+    }
+    assert_eq!(connects.lock().unwrap().len(), 5);
+
+    // Without a target the first discovered service is still used.
+    let res = client.connect_op("connect-mdns", None).await.unwrap();
+    assert_eq!(res["connected"], "192.0.2.10:40001");
+    srv.abort();
+}
+
+#[tokio::test]
 async fn wave2_ipv6_url_parser_and_streaming_https_sha256_to_file() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{RootCertStore, ServerConfig};
